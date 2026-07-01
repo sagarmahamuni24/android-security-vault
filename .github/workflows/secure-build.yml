@@ -1,0 +1,93 @@
+name: 🔐 Secure Build & VAPT Check
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  security-build:
+    name: Build with Secret Injection
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Validate no hardcoded secrets
+        run: |
+          echo "🔍 Scanning for hardcoded secrets..."
+          # Fail if any hardcoded API keys found in source
+          if grep -r "api_key\s*=\s*\"[A-Za-z0-9]" app/src/ --include="*.kt" --include="*.java"; then
+            echo "❌ HARDCODED SECRET DETECTED — Build blocked"
+            exit 1
+          fi
+          echo "✅ No hardcoded secrets found"
+
+      - name: Inject secrets from GitHub Secrets
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          PLAY_INTEGRITY_KEY: ${{ secrets.PLAY_INTEGRITY_KEY }}
+        run: |
+          echo "Secrets injected as environment variables — never written to disk"
+
+      - name: Build Debug
+        run: ./gradlew assembleDebug
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          PLAY_INTEGRITY_KEY: ${{ secrets.PLAY_INTEGRITY_KEY }}
+
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Run Security Tests
+        run: ./gradlew testDebugUnitTest --tests "*Security*" --tests "*Root*" --tests "*Integrity*"
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: app/build/reports/tests/
+
+  release-build:
+    name: Signed Release Build
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    needs: security-build
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Build Release APK
+        run: ./gradlew assembleRelease
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          PLAY_INTEGRITY_KEY: ${{ secrets.PLAY_INTEGRITY_KEY }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Sign APK
+        uses: r0adkll/sign-android-release@v1
+        with:
+          releaseDirectory: app/build/outputs/apk/release
+          signingKeyBase64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          alias: ${{ secrets.KEY_ALIAS }}
+          keyStorePassword: ${{ secrets.KEYSTORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
